@@ -1,6 +1,6 @@
-// Assert that every route this plugin registers sits behind DSH's own
-// connection fence (ctx.connection.requestRejection): a refused caller must
-// never reach the route body, and an admitted one must still work.
+// Assert that every route this plugin registers uses DSH's request fence:
+// DSH 0.3 enforces WebRoute auth ('required') before calling the handler;
+// legacy DSH 0.2 exposes ctx.connection.requestRejection() instead.
 // Usage: node scripts/test-access.mjs
 import assert from 'node:assert/strict'
 import { apply } from '../index.js'
@@ -34,16 +34,17 @@ function makeRequest({ method = 'GET', url = PREFIX + '/health', body = null } =
 }
 
 // Mount the real plugin against a stub Context and capture the registered
-// prefix handler, so the assertions exercise index.js itself.
-function mount(rejection) {
-  let handler = null
+// prefix route, so the assertions exercise index.js itself.
+// - legacy: DSH 0.2, handler-side ctx.connection.requestRejection(req).
+// - modern: DSH 0.3, WebRoute auth is enforced before the handler runs and
+//   connection.requestRejection no longer exists.
+function mount(mode, rejection) {
+  let route = null
   const ctx = {
-    connection: {
-      requestRejection: () => rejection,
-    },
+    connection: mode === 'legacy' ? { requestRejection: () => rejection } : {},
     webServer: {
-      register(route) {
-        handler = route.handler
+      register(registered) {
+        route = registered
         return () => {}
       },
     },
@@ -56,8 +57,19 @@ function mount(rejection) {
     logger: { warn() {} },
   }
   apply(ctx)
-  assert.ok(handler, 'apply() must register the /api/diagram-leapavid handler')
-  return handler
+  assert.ok(route && route.handler, 'apply() must register the /api/diagram-leapavid handler')
+  assert.equal(route.auth, 'required', 'route must require DSH WebRoute admission')
+  return route
+}
+
+function expectFence(res, status, label) {
+  assert.equal(res.status, status, label + ': refusal status must be ' + status)
+  const payload = JSON.parse(res.body)
+  assert.equal(payload.ok, false, label + ': refusal payload')
+  assert.equal(payload.error, status === 401 ? '需要登录 DSH 才能使用图表工坊接口' : '请求来源未被 DSH 接受')
+  assert.equal(payload.prompt, undefined, label + ': prompt must not be composed for a refused caller')
+  assert.equal(payload.palettes, undefined, label + ': palettes must not be served to a refused caller')
+  assert.equal(payload.specs, undefined, label + ': health payload must not leak')
 }
 
 const probes = [
@@ -71,47 +83,47 @@ const probes = [
       body: { slug: 'flowchart', name: '测试图', content: 'A -> B' },
     },
   },
-  { label: 'GET unknown tail', request: { method: 'GET', url: PREFIX + '/nope' } },
 ]
 
-// 1. A refused caller is answered by the fence alone: no payload from any route.
+// 1. Legacy DSH 0.2: the handler-side fence rejects refused callers on every route.
 for (const status of [401, 403]) {
   for (const probe of probes) {
     const res = makeResponse()
-    await mount(status)(makeRequest(probe.request), res)
-    assert.equal(res.status, status, probe.label + ': refusal status must be ' + status)
-    const payload = JSON.parse(res.body)
-    assert.equal(payload.ok, false, probe.label + ': refusal payload')
-    assert.equal(payload.error, status === 401 ? '需要登录 DSH 才能使用图表工坊接口' : '请求来源未被 DSH 接受')
-    assert.equal(payload.prompt, undefined, probe.label + ': prompt must not be composed for a refused caller')
-    assert.equal(payload.palettes, undefined, probe.label + ': palettes must not be served to a refused caller')
-    assert.equal(payload.specs, undefined, probe.label + ': health payload must not leak')
+    await mount('legacy', status).handler(makeRequest(probe.request), res)
+    expectFence(res, status, probe.label)
   }
 }
 
-// 2. An admitted caller keeps the previous behaviour, route by route.
+// 2. Modern DSH 0.3: no requestRejection method. The route declares
+// auth:'required', which is enforced by the host before the handler.
+// An admitted caller's request must be served without calling the removed API.
+const modern = mount('modern')
 const health = makeResponse()
-await mount(undefined)(makeRequest(probes[0].request), health)
+await modern.handler(makeRequest(probes[0].request), health)
 assert.equal(health.status, 200)
 const healthBody = JSON.parse(health.body)
 assert.equal(healthBody.ok, true)
 assert.ok(Array.isArray(healthBody.specs) && healthBody.specs.length > 0, 'health still lists the spec tiers')
 
 const palettes = makeResponse()
-await mount(undefined)(makeRequest(probes[1].request), palettes)
+await modern.handler(makeRequest(probes[1].request), palettes)
 assert.equal(palettes.status, 200)
 assert.ok(Array.isArray(JSON.parse(palettes.body).palettes), 'palettes still served to an admitted caller')
 
 const prompt = makeResponse()
-await mount(undefined)(makeRequest(probes[2].request), prompt)
+await modern.handler(makeRequest(probes[2].request), prompt)
 assert.equal(prompt.status, 200)
 const promptBody = JSON.parse(prompt.body)
 assert.ok(promptBody.prompt && promptBody.prompt.includes('执行契约'), 'admitted POST still composes the prompt')
 assert.equal(promptBody.slug, 'flowchart')
 
-// 3. An admitted caller still gets the route's own 404s.
+// 3. An admitted legacy caller also keeps working, including the route's own 404s.
+const legacyHealth = makeResponse()
+await mount('legacy', undefined).handler(makeRequest(probes[0].request), legacyHealth)
+assert.equal(legacyHealth.status, 200)
+
 const missing = makeResponse()
-await mount(undefined)(makeRequest(probes[3].request), missing)
+await modern.handler(makeRequest({ method: 'GET', url: PREFIX + '/nope' }), missing)
 assert.equal(missing.status, 404)
 
-console.log('ok: ' + probes.length + ' probes fenced for 401/403, admitted requests still served')
+console.log('ok: ' + probes.length + ' probes fenced for legacy 401/403 + modern auth=required, admitted requests still served')
